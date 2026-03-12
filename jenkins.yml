@@ -1,0 +1,321 @@
+docker run --rm \
+ -v $(pwd):/src \
+ -v $(pwd)/reports:/report \
+ owasp/dependency-check:latest \
+ --scan /src \
+ --format XML \
+ --out /report \
+ --nvdApiKey "akkdssdf-ads-kdsjka-skla-sjakaka" \
+ --enableExperimental
+
+docker run --rm \
+ -v $(pwd)/reports/zap-wrk:/zap/wrk \
+ -v $(pwd)/reports:/zap/output \
+ zaproxy/zap-stable:latest \
+ zap-full-scan.py \
+ -t https://web-app.example.com \
+ -r zap-full-report.html \
+ -x zap-full-report.xml \
+ -J zap-full-report.json \
+ -d
+
+curl -k -X POST "https://defect-dojo.example.com/api/v2/import-scan/" -H "Authorization: Token asjklfjsakljksajlajlkjlaksdsfdsfss" -F "engagement=46" -F "product=7" -F "scan_type=Dependency Check Scan" -F "file=@reports/reports/zap-wrk/zap-report.xml"
+
+------------------------------------------------------- ################ github action ################## -----------------------------------------------
+
+name: Security Scans (OWASP + ZAP + Snyk)
+
+on:
+ workflow_dispatch:
+ push:
+ branches: [ master ]
+ pull_request:
+
+jobs:
+ security-scan:
+ runs-on: ubuntu-latest
+
+ env:
+ DEFECTDOJO_URL: ${{ secrets.DEFECTDOJO_URL }}
+ PRODUCT_ID: ${{ secrets.DD_PRODUCT_ID }}
+ ENGAGEMENT_ID: ${{ secrets.DD_ENGAGEMENT_ID }}
+ DD_API: ${{ secrets.DEFECTDOJO_API_KEY }}
+
+ steps:
+ - name: Checkout Repo
+ uses: actions/checkout@v4
+
+ - name: Create report directories
+ run: mkdir -p reports zap-wrk
+
+ # Install Node
+ - name: Setup Node.js
+ uses: actions/setup-node@v4
+ with:
+ node-version: 20
+
+ - name: Install Node Dependencies
+ run: npm install || true
+
+ - name: Fix permissions
+ run: sudo chmod -R 777 reports
+
+ # ------------------------------
+ # OWASP DEPENDENCY-CHECK
+ # ------------------------------
+ - name: Run OWASP Dependency-Check
+ run: |
+ docker run --rm \
+ --user 1000:1000 \
+ -v ${{ github.workspace }}:/src \
+ -v ${{ github.workspace }}/reports:/report \
+ owasp/dependency-check:latest \
+ --scan /src \
+ --format XML \
+ --out /report \
+ --nvdApiKey "${{ secrets.NVD_API_KEY }}" \
+ --enableExperimental || true
+
+ # ------------------------------
+ # ZAP
+ # ------------------------------
+ - name: Run ZAP Full Scan
+ run: |
+ docker run --rm \
+ -v ${{ github.workspace }}/zap-wrk:/zap/wrk \
+ -v ${{ github.workspace }}/reports:/zap/output \
+ zaproxy/zap-stable \
+ zap-full-scan.py \
+ -t "${{ secrets.ZAP_TARGET_URL }}" \
+ -r /zap/output/zap-full-report.html \
+ -x /zap/output/zap-report.xml \
+ -J /zap/output/zap-report.json \
+ -d || true
+
+ # ------------------------------
+ # SNYK Manual Scan
+ # ------------------------------
+ - name: Install Snyk
+ run: npm install -g snyk
+
+ - name: Run Snyk Scan (JSON output)
+ env:
+ SNYK_TOKEN: ${{ secrets.SNYK_API_TOKEN }}
+ run: |
+ snyk test --json > reports/snyk-report.json || true
+
+ # ------------------------------
+ # DEFECTDOJO UPLOADS
+ # ------------------------------
+
+ - name: Upload Dependency-Check
+ run: |
+ if [ -f reports/dependency-check-report.xml ]; then
+ curl -k -X POST "$DEFECTDOJO_URL/api/v2/import-scan/" \
+ -H "Authorization: Token $DD_API" \
+ -F "engagement=$ENGAGEMENT_ID" \
+ -F "product=$PRODUCT_ID" \
+ -F "scan_type=Dependency Check Scan" \
+ -F "file=@reports/dependency-check-report.xml"
+ fi
+
+ - name: Upload ZAP Scan
+ run: |
+ if [ -f reports/zap-report.xml ]; then
+ curl -k -X POST "$DEFECTDOJO_URL/api/v2/import-scan/" \
+ -H "Authorization: Token $DD_API" \
+ -F "engagement=$ENGAGEMENT_ID" \
+ -F "product=$PRODUCT_ID" \
+ -F "scan_type=ZAP Scan" \
+ -F "verified=true" \
+ -F "active=true" \
+ -F "file=@reports/zap-report.xml"
+ fi
+
+ - name: Upload Snyk Scan
+ run: |
+ if [ -f reports/snyk-report.json ]; then
+ curl -k -X POST "$DEFECTDOJO_URL/api/v2/import-scan/" \
+ -H "Authorization: Token $DD_API" \
+ -F "engagement=$ENGAGEMENT_ID" \
+ -F "product=$PRODUCT_ID" \
+ -F "scan_type=Snyk Scan" \
+ -F "file=@reports/snyk-report.json"
+ fi
+
+ - name: Upload Artifacts
+ uses: actions/upload-artifact@v4
+ with:
+ name: security-reports
+ path: reports
+
+-------------------------------------------------------- ################## jenkins pipeline ################# --------------------------------------------
+
+pipeline {
+ agent { label 'project-server' }
+
+ tools {
+ jdk 'java17'
+ }
+
+ environment {
+ DEFECTDOJO_URL = "https://defect-dojo.example.com"
+ PRODUCT_ID = "7"
+ ENGAGEMENT_ID = "46"
+
+ REPORT_DIR = "reports"
+ ZAP_DIR = "zap-wrk"
+
+ DDC_XML = "dependency-check-report.xml"
+ ZAP_XML = "zap-report.xml"
+ SNYK_JSON = "snyk-report.json"
+
+ NVD_KEY = credentials('nvd-api-key')
+ DD_API = credentials('defectdojo-api-key')
+ SNYK_TOKEN = credentials('snyk-api-token')
+ }
+
+ stages {
+
+ stage('Git Clone') {
+ steps {
+ echo "Cloning Bitbucket repository..."
+ checkout scmGit(
+ branches: [[name: '*/local']],
+ extensions: [],
+ userRemoteConfigs: [[
+ url: 'https://siddhantpandey@bitbucket.org/backend.git',
+ credentialsId: 'Bitbucket-credentials'
+ ]]
+ )
+
+ sh """
+ mkdir -p ${REPORT_DIR}
+ mkdir -p ${ZAP_DIR}
+ chmod 777 ${REPORT_DIR} ${ZAP_DIR}
+ """
+ }
+ }
+
+ stage('Install Python Dependencies') {
+ steps {
+ echo "Installing Python dependencies..."
+ sh """
+ python3 -m venv .venv
+ . .venv/bin/activate && pip install --upgrade pip
+ . .venv/bin/activate && pip install -r requirements.txt
+ """
+ }
+ }
+
+ stage('Run Dependency-Check') {
+ steps {
+ catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+ sh """
+ docker run --rm \
+ -v \$(pwd):/src \
+ -v \$(pwd)/${REPORT_DIR}:/report \
+ owasp/dependency-check:latest \
+ --scan /src \
+ --format XML \
+ --out /report \
+ --nvdApiKey ${NVD_KEY} \
+ --enableExperimental
+ """
+ }
+ }
+ }
+
+ stage('Run ZAP Full Scan') {
+ steps {
+ catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+ sh """
+ docker run --rm \
+ -v \$(pwd)/${ZAP_DIR}:/zap/wrk \
+ -v \$(pwd)/${REPORT_DIR}:/zap/output \
+ zaproxy/zap-stable:latest \
+ zap-full-scan.py \
+ -t https://flight-tracker.techdigitem.com \
+ -r /zap/output/zap-full-report.html \
+ -x /zap/output/${ZAP_XML} \
+ -J /zap/output/zap-full-report.json \
+ -d || true
+ """
+ }
+ }
+ }
+
+ stage('Run Snyk Scan') {
+ steps {
+ catchError(buildResult: 'SUCCESS', stageResult: 'UNSTABLE') {
+ echo "Running Snyk Scan..."
+
+ sh '''
+ docker run --rm \
+ -e SNYK_TOKEN="${SNYK_TOKEN}" \
+ -v $(pwd):/app \
+ -w /app \
+ snyk/snyk:python-3.12-preview \
+ snyk test --file=requirements.txt --package-manager=pip --json --exit-code=0 \
+ > reports/snyk-report.json || true
+ '''
+ }
+ }
+}
+
+ stage('Upload Reports to DefectDojo') {
+ steps {
+ sh """
+ if [ -f ${REPORT_DIR}/${DDC_XML} ]; then
+ curl -k -X POST "${DEFECTDOJO_URL}/api/v2/import-scan/" \
+ -H "Authorization: Token ${DD_API}" \
+ -F "engagement=${ENGAGEMENT_ID}" \
+ -F "product=${PRODUCT_ID}" \
+ -F "scan_type=Dependency Check Scan" \
+ -F "file=@${REPORT_DIR}/${DDC_XML}"
+ fi
+ """
+
+ sh """
+ if [ -f ${REPORT_DIR}/${ZAP_XML} ]; then
+ curl -k -X POST "${DEFECTDOJO_URL}/api/v2/import-scan/" \
+ -H "Authorization: Token ${DD_API}" \
+ -F "engagement=${ENGAGEMENT_ID}" \
+ -F "product=${PRODUCT_ID}" \
+ -F "verified=true" \
+ -F "active=true" \
+ -F "lead=1" \
+ -F "tags=test" \
+ -F "scan_type=ZAP Scan" \
+ -F "minimum_severity=Info" \
+ -F "close_old_findings=false" \
+ -F "file=@${REPORT_DIR}/${ZAP_XML}"
+ fi
+ """
+
+ sh """
+ if [ -f ${REPORT_DIR}/${SNYK_JSON} ]; then
+ curl -k -X POST "${DEFECTDOJO_URL}/api/v2/import-scan/" \
+ -H "Authorization: Token ${DD_API}" \
+ -F "engagement=${ENGAGEMENT_ID}" \
+ -F "product=${PRODUCT_ID}" \
+ -F "scan_type=Snyk Scan" \
+ -F "active=true" \
+ -F "verified=true" \
+ -F "close_old_findings=false" \
+ -F "file=@${REPORT_DIR}/${SNYK_JSON}"
+ fi
+ """
+ }
+ }
+ }
+
+ post {
+ success {
+ echo "Pipeline executed successfully."
+ }
+ failure {
+ echo "Pipeline failed — check logs."
+ }
+ }
+}
